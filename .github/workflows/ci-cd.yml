@@ -1,0 +1,192 @@
+name: 🚗 AutoPrice AI — CI/CD Pipeline
+
+# ─────────────────────────────────────────────────────────────────
+# CUÁNDO SE EJECUTA ESTE PIPELINE
+# ─────────────────────────────────────────────────────────────────
+on:
+  push:
+    branches: [ "main", "develop" ]   # Al subir código a main o develop
+  pull_request:
+    branches: [ "main" ]              # Al abrir un Pull Request hacia main
+
+# ─────────────────────────────────────────────────────────────────
+# JOBS (etapas del pipeline)
+# ─────────────────────────────────────────────────────────────────
+jobs:
+
+  # ══════════════════════════════════════════════════════
+  # JOB 1: CALIDAD DE CÓDIGO
+  # Verifica que el código esté limpio antes de testear
+  # ══════════════════════════════════════════════════════
+  code-quality:
+    name: 🔍 Calidad de Código
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: 🐍 Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 📦 Instalar dependencias de calidad
+        run: |
+          pip install flake8
+
+      - name: 🔎 Verificar sintaxis Python (Flake8)
+        run: |
+          # Verifica errores críticos de sintaxis (E9=error de sintaxis, F63=errores fatales)
+          # W503 y E501 son advertencias de estilo que no bloqueamos
+          flake8 app.py train_and_save_model.py --count \
+            --select=E9,F63,F7,F82 \
+            --show-source \
+            --statistics
+          echo "✅ Código sin errores de sintaxis"
+
+
+  # ══════════════════════════════════════════════════════
+  # JOB 2: TESTS AUTOMÁTICOS (el corazón del CI)
+  # Entrena el modelo y ejecuta todos los tests
+  # Depende de que el Job 1 haya pasado
+  # ══════════════════════════════════════════════════════
+  tests:
+    name: 🧪 Tests Automáticos
+    runs-on: ubuntu-latest
+    needs: code-quality        # Solo corre si code-quality pasó
+
+    steps:
+      - name: 📥 Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: 🐍 Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 📦 Instalar dependencias del proyecto
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov httpx
+
+      - name: 🏋️ Entrenar y guardar el modelo ML
+        run: |
+          echo "Entrenando modelo RandomForest..."
+          python train_and_save_model.py
+          echo "✅ Modelo entrenado y guardado: modelo_precio_auto.joblib"
+
+      - name: 🧪 Ejecutar tests con reporte de cobertura
+        run: |
+          pytest test_app.py -v \
+            --tb=short \
+            --cov=app \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            -p no:warnings
+
+      - name: 📊 Publicar reporte de cobertura
+        uses: actions/upload-artifact@v4
+        if: always()     # Sube el reporte aunque los tests fallen
+        with:
+          name: coverage-report
+          path: coverage.xml
+          retention-days: 30
+
+
+  # ══════════════════════════════════════════════════════
+  # JOB 3: VALIDACIÓN DEL MODELO ML
+  # Verifica que el modelo entrenado cumple métricas mínimas
+  # Depende de que los tests hayan pasado
+  # ══════════════════════════════════════════════════════
+  model-validation:
+    name: 📈 Validación del Modelo ML
+    runs-on: ubuntu-latest
+    needs: tests
+
+    steps:
+      - name: 📥 Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: 🐍 Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 📦 Instalar dependencias
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 🏋️ Entrenar modelo
+        run: python train_and_save_model.py
+
+      - name: 📊 Validar métricas del modelo (gate de calidad)
+        run: |
+          python - <<'EOF'
+          import pandas as pd
+          import joblib
+          from sklearn.metrics import r2_score, mean_absolute_error
+
+          print("=" * 50)
+          print("VALIDACIÓN DE MÉTRICAS DEL MODELO")
+          print("=" * 50)
+
+          model = joblib.load("modelo_precio_auto.joblib")
+          test_df = pd.read_csv("autos_usados_test.csv")
+          X_test = test_df.drop(columns=["precio"])
+          y_test = test_df["precio"]
+          y_pred = model.predict(X_test)
+
+          r2  = r2_score(y_test, y_pred)
+          mae = mean_absolute_error(y_test, y_pred)
+
+          print(f"  R² Score : {r2:.4f}  (mínimo requerido: 0.85)")
+          print(f"  MAE      : ${mae:,.2f}")
+          print("=" * 50)
+
+          # GATE DE CALIDAD — si no pasa, el pipeline falla aquí
+          assert r2 >= 0.85, f"❌ GATE FALLIDO: R²={r2:.4f} < 0.85. El modelo no cumple el estándar mínimo."
+          print("✅ GATE APROBADO: El modelo cumple los estándares de calidad")
+          print("✅ Listo para deployment")
+          EOF
+
+      - name: 💾 Guardar modelo como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelo-ml-validado
+          path: modelo_precio_auto.joblib
+          retention-days: 7
+
+
+  # ══════════════════════════════════════════════════════
+  # JOB 4: RESUMEN FINAL DEL PIPELINE
+  # Muestra un resumen del estado de todos los jobs
+  # ══════════════════════════════════════════════════════
+  pipeline-summary:
+    name: 📋 Resumen del Pipeline
+    runs-on: ubuntu-latest
+    needs: [code-quality, tests, model-validation]
+    if: always()    # Corre siempre, incluso si algo falló
+
+    steps:
+      - name: 📋 Mostrar estado del pipeline
+        run: |
+          echo "══════════════════════════════════════════════"
+          echo "          RESUMEN CI/CD — AutoPrice AI"
+          echo "══════════════════════════════════════════════"
+          echo "  🔍 Calidad de código : ${{ needs.code-quality.result }}"
+          echo "  🧪 Tests automáticos : ${{ needs.tests.result }}"
+          echo "  📈 Validación modelo : ${{ needs.model-validation.result }}"
+          echo "══════════════════════════════════════════════"
+          
+          if [[ "${{ needs.model-validation.result }}" == "success" ]]; then
+            echo "  ✅ PIPELINE EXITOSO — Código listo para producción"
+          else
+            echo "  ❌ PIPELINE FALLIDO — Revisar errores arriba"
+            exit 1
+          fi
